@@ -31,7 +31,7 @@ type MessageItem = {
   createdAt: string;
 };
 
-type StudentItem = { id: string; name: string; email: string };
+type StudentItem = { id: string; name: string; email: string; courses: { id: string; title: string }[] };
 
 export function MessagesView({
   isStaff,
@@ -55,16 +55,60 @@ export function MessagesView({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [studentSearch, setStudentSearch] = useState("");
   const [staffList, setStaffList] = useState<StaffItem[]>([]);
+  const [courseFilter, setCourseFilter] = useState("");
+  const [enrollmentFilter, setEnrollmentFilter] = useState("");
+  const [bulkMode, setBulkMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectionCount, setSelectionCount] = useState("10");
+  const [bulkText, setBulkText] = useState("");
+  const [bulkSending, setBulkSending] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [studentsLoading, setStudentsLoading] = useState(isStaff);
+  const [studentsError, setStudentsError] = useState("");
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesScrollRef = useRef<HTMLDivElement>(null);
 
-  const filteredStudents = !studentSearch.trim()
-    ? students
-    : students.filter(
-        (s) =>
-          (s.name || "").toLowerCase().includes(studentSearch.trim().toLowerCase()) ||
-          (s.email || "").toLowerCase().includes(studentSearch.trim().toLowerCase())
-      );
+  const courseOptions = Array.from(new Map(students.flatMap((s) => s.courses).map((c) => [c.id, c])).values())
+    .sort((a, b) => a.title.localeCompare(b.title, "ar"));
+  const filteredStudents = students.filter((s) => {
+    const query = studentSearch.trim().toLowerCase();
+    return (!query || s.name.toLowerCase().includes(query) || s.email.toLowerCase().includes(query))
+      && (!courseFilter || s.courses.some((c) => c.id === courseFilter))
+      && (!enrollmentFilter || (enrollmentFilter === "enrolled" ? s.courses.length > 0 : s.courses.length === 0));
+  });
+  const allFilteredSelected = filteredStudents.length > 0 && filteredStudents.every((s) => selectedIds.includes(s.id));
+
+  function toggleStudent(id: string) {
+    setNotice("");
+    setSelectedIds((prev) => prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]);
+  }
+
+  async function sendBulk() {
+    if (!bulkText.trim() || !selectedIds.length || bulkSending) return;
+    setBulkSending(true);
+    setNotice("");
+    try {
+      const res = await fetch("/api/messages/bulk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ studentIds: selectedIds, content: bulkText.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "تعذر إرسال الرسائل");
+      setBulkText("");
+      setNotice(`تم إرسال الرسالة إلى ${data.sentCount} طالب بنجاح`);
+      // Refresh separately: a refresh failure must not suggest retrying a successful send.
+      fetch("/api/messages/conversations").then((r) => r.json()).then((list) => {
+        if (Array.isArray(list)) setConversations(list);
+      }).catch(() => {});
+      setSelectedConversationId(null);
+      setSelectedStudentId(null);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "تعذر إرسال الرسائل");
+    } finally {
+      setBulkSending(false);
+    }
+  }
 
   useEffect(() => {
     fetch("/api/messages/conversations")
@@ -74,9 +118,10 @@ export function MessagesView({
       .finally(() => setLoading(false));
     if (isStaff) {
       fetch("/api/messages/students")
-        .then((r) => r.json())
+        .then((r) => { if (!r.ok) throw new Error(); return r.json(); })
         .then((data) => setStudents(Array.isArray(data) ? data : []))
-        .catch(() => setStudents([]));
+        .catch(() => setStudentsError("تعذر تحميل الطلبة. حدّث الصفحة للمحاولة مرة أخرى."))
+        .finally(() => setStudentsLoading(false));
     } else {
       fetch("/api/messages/staff")
         .then((r) => r.json())
@@ -86,17 +131,19 @@ export function MessagesView({
   }, [isStaff]);
 
   useEffect(() => {
-    if (!selectedConversationId) {
+    if (!selectedConversationId || bulkMode) {
       setMessages([]);
       return;
     }
+    const controller = new AbortController();
     setMessagesLoading(true);
-    fetch(`/api/messages/conversations/${selectedConversationId}`)
+    fetch(`/api/messages/conversations/${selectedConversationId}`, { signal: controller.signal })
       .then((r) => r.json())
       .then((data) => setMessages(Array.isArray(data.messages) ? data.messages : []))
-      .catch(() => setMessages([]))
-      .finally(() => setMessagesLoading(false));
-  }, [selectedConversationId]);
+      .catch(() => { if (!controller.signal.aborted) setMessages([]); })
+      .finally(() => { if (!controller.signal.aborted) setMessagesLoading(false); });
+    return () => controller.abort();
+  }, [selectedConversationId, bulkMode]);
 
   useEffect(() => {
     const container = messagesScrollRef.current;
@@ -246,21 +293,60 @@ export function MessagesView({
     : null;
 
   return (
-    <div className="grid gap-4 md:grid-cols-[280px_1fr]">
+    <div className="grid gap-4 md:grid-cols-[320px_minmax(0,1fr)]">
       <div className="rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
         {isStaff ? (
           <>
             <h3 className="mb-3 font-medium text-[var(--color-foreground)]">الطلبة</h3>
+            <div className="mb-3 flex gap-2" aria-label="طريقة المراسلة">
+              <button type="button" disabled={bulkSending} aria-pressed={!bulkMode} onClick={() => setBulkMode(false)} className={`flex-1 rounded-[var(--radius-btn)] border border-[var(--color-border)] px-2 py-2 text-sm ${!bulkMode ? "bg-[var(--color-primary)]/20 text-[var(--color-primary)]" : ""}`}>محادثة فردية</button>
+              <button type="button" disabled={bulkSending} aria-pressed={bulkMode} onClick={() => setBulkMode(true)} className={`flex-1 rounded-[var(--radius-btn)] border border-[var(--color-border)] px-2 py-2 text-sm ${bulkMode ? "bg-[var(--color-primary)]/20 text-[var(--color-primary)]" : ""}`}>رسالة جماعية</button>
+            </div>
             <input
               type="search"
+              aria-label="البحث عن طالب بالاسم أو البريد"
               value={studentSearch}
               onChange={(e) => setStudentSearch(e.target.value)}
-              placeholder="بحث عن اسم الطالب..."
+              placeholder="بحث بالاسم أو البريد..."
               className="mb-3 w-full rounded-[var(--radius-btn)] border border-[var(--color-border)] bg-[var(--color-background)] px-3 py-2 text-sm placeholder:text-[var(--color-muted)]"
             />
+            <label className="mb-3 block text-sm">الكورس
+              <select value={courseFilter} onChange={(e) => setCourseFilter(e.target.value)} className="mt-1 w-full rounded-[var(--radius-btn)] border border-[var(--color-border)] bg-[var(--color-background)] px-3 py-2">
+                <option value="">كل الكورسات</option>
+                {courseOptions.map((c) => <option key={c.id} value={c.id}>{c.title}</option>)}
+              </select>
+            </label>
+            <label className="mb-3 block text-sm">حالة التسجيل
+              <select value={enrollmentFilter} onChange={(e) => setEnrollmentFilter(e.target.value)} className="mt-1 w-full rounded-[var(--radius-btn)] border border-[var(--color-border)] bg-[var(--color-background)] px-3 py-2">
+                <option value="">كل الطلبة</option>
+                <option value="enrolled">مسجلون في كورسات</option>
+                <option value="none">غير مسجلين في كورسات</option>
+              </select>
+            </label>
+            <p className="mb-2 text-xs text-[var(--color-muted)]">النتائج: {filteredStudents.length} من {students.length}</p>
+            {bulkMode && (
+              <fieldset disabled={bulkSending} className="mb-3 space-y-2 border-b border-[var(--color-border)] pb-3 text-sm">
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" checked={allFilteredSelected} onChange={() => setSelectedIds((prev) => allFilteredSelected ? prev.filter((id) => !filteredStudents.some((s) => s.id === id)) : [...new Set([...prev, ...filteredStudents.map((s) => s.id)])])} />
+                  تحديد كل النتائج ({filteredStudents.length})
+                </label>
+                <div className="flex items-center gap-2">
+                  <input type="number" aria-label="عدد الطلبة المراد تحديدهم" min="1" max={Math.min(filteredStudents.length, 500)} value={selectionCount} onChange={(e) => setSelectionCount(e.target.value)} className="w-20 rounded border border-[var(--color-border)] bg-[var(--color-background)] px-2 py-1" />
+                  <button type="button" disabled={!Number.isInteger(Number(selectionCount)) || Number(selectionCount) < 1 || !filteredStudents.length} onClick={() => setSelectedIds(filteredStudents.slice(0, Math.min(Number(selectionCount), 500)).map((s) => s.id))} className="text-[var(--color-primary)] disabled:opacity-50">تحديد أول عدد من النتائج</button>
+                </div>
+                <p className="text-xs text-[var(--color-muted)]">اختيار العدد يستبدل التحديد الحالي. تغيير الفلاتر يحتفظ بالتحديد.</p>
+                <div className="flex justify-between"><span>المحددون: {selectedIds.length} (خارج النتائج: {selectedIds.filter((id) => !filteredStudents.some((s) => s.id === id)).length})</span><button type="button" onClick={() => setSelectedIds([])} className="text-[var(--color-primary)]">إلغاء الكل</button></div>
+              </fieldset>
+            )}
             <ul className="max-h-[420px] space-y-1 overflow-y-auto">
               {filteredStudents.map((s) => (
                 <li key={s.id}>
+                  {bulkMode ? (
+                    <label className={`flex cursor-pointer items-start gap-2 rounded-[var(--radius-btn)] px-3 py-2 text-sm ${selectedIds.includes(s.id) ? "bg-[var(--color-primary)]/20" : "hover:bg-[var(--color-background)]"}`}>
+                      <input type="checkbox" className="mt-1" checked={selectedIds.includes(s.id)} disabled={bulkSending} onChange={() => toggleStudent(s.id)} />
+                      <span className="min-w-0"><span className="block">{s.name || s.email}</span><span className="block text-xs text-[var(--color-muted)]">{s.courses.map((c) => c.title).join("، ") || "غير مسجل في كورسات"}</span></span>
+                    </label>
+                  ) : (
                   <button
                     type="button"
                     onClick={() => openChatWithStudent(s.id)}
@@ -268,10 +354,14 @@ export function MessagesView({
                     className={`w-full rounded-[var(--radius-btn)] px-3 py-2 text-right text-sm ${selectedStudentId === s.id || conversations.find((c) => c.id === selectedConversationId)?.studentUserId === s.id ? "bg-[var(--color-primary)]/20 text-[var(--color-primary)]" : "hover:bg-[var(--color-background)]"}`}
                   >
                     {s.name || s.email}
+                    <span className="mt-1 block text-xs text-[var(--color-muted)]">{s.courses.map((c) => c.title).join("، ") || "غير مسجل في كورسات"}</span>
                   </button>
+                  )}
                 </li>
               ))}
-              {students.length === 0 && !loading && <p className="text-sm text-[var(--color-muted)]">لا يوجد طلبة</p>}
+              {studentsLoading && <li className="text-sm text-[var(--color-muted)]">جاري تحميل الطلبة...</li>}
+              {studentsError && <li role="alert" className="text-sm text-red-500">{studentsError}</li>}
+              {students.length === 0 && !studentsLoading && !studentsError && <li className="text-sm text-[var(--color-muted)]">لا يوجد طلبة</li>}
               {students.length > 0 && filteredStudents.length === 0 && <p className="text-sm text-[var(--color-muted)]">لا توجد نتائج للبحث</p>}
             </ul>
           </>
@@ -306,7 +396,18 @@ export function MessagesView({
       </div>
 
       <div className="flex min-h-[400px] flex-col rounded-[var(--radius-card)] border border-[var(--color-border)] bg-[var(--color-surface)]">
-        {!selectedConversationId ? (
+        {isStaff && bulkMode ? (
+          <div className="flex flex-1 flex-col gap-4 p-5">
+            <div><h3 className="font-medium">إرسال رسالة جماعية</h3><p className="mt-2 text-sm text-[var(--color-muted)]">ستصل الرسالة لكل طالب في محادثة خاصة منفصلة. اختر الطلبة من القائمة ثم اكتب رسالتك.</p></div>
+            <p className="text-sm">عدد المستلمين: {selectedIds.length}</p>
+            {selectedIds.length > 0 && <div className="flex max-h-32 flex-wrap gap-2 overflow-y-auto">{students.filter((s) => selectedIds.includes(s.id)).map((s) => <button key={s.id} type="button" disabled={bulkSending} onClick={() => toggleStudent(s.id)} aria-label={`إزالة ${s.name || s.email} من المستلمين`} className="rounded-full border border-[var(--color-border)] px-3 py-1 text-xs">{s.name || s.email} ×</button>)}</div>}
+            <label htmlFor="bulk-message" className="text-sm">نص الرسالة</label>
+            <textarea id="bulk-message" rows={7} maxLength={10000} disabled={bulkSending} value={bulkText} onChange={(e) => setBulkText(e.target.value)} placeholder="اكتب رسالة لكل الطلبة المحددين..." className="w-full flex-1 rounded-[var(--radius-btn)] border border-[var(--color-border)] bg-[var(--color-background)] px-3 py-2 text-sm" />
+            <p className="text-xs text-[var(--color-muted)]">{bulkText.length} / 10000 حرف • بحد أقصى 500 طالب في الإرسال الواحد</p>
+            <button type="button" onClick={sendBulk} disabled={bulkSending || !bulkText.trim() || !selectedIds.length || selectedIds.length > 500} className="self-start rounded-[var(--radius-btn)] bg-[var(--color-primary)] px-5 py-3 text-sm font-medium text-white disabled:opacity-50">{bulkSending ? "جاري الإرسال..." : `إرسال إلى ${selectedIds.length} طالب`}</button>
+            {notice && <p role="status" className="text-sm">{notice}</p>}
+          </div>
+        ) : !selectedConversationId ? (
           <div className="flex flex-1 items-center justify-center text-[var(--color-muted)]">
             {isStaff ? "اختر طالباً لبدء المحادثة" : "اختر محادثة لعرض الرسائل"}
           </div>

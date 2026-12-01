@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
-import { getStudentsEnrolledInTeacherCourses, getUsersByRole } from "@/lib/db";
+import { getMessagingStudents } from "@/lib/db";
 
 /** قائمة الطلبة (للأدمن/مساعد لاختيار طالب للتواصل) — للمدرس: طلاب اشتركوا في كورساته */
 export async function GET() {
@@ -14,9 +14,6 @@ export async function GET() {
     return NextResponse.json({ error: "غير مصرح" }, { status: 403 });
   }
 
-  const students =
-    role === "TEACHER"
-      ? await getStudentsEnrolledInTeacherCourses(session.user.id)
-      : await getUsersByRole("STUDENT");
-  return NextResponse.json(students.map((u) => ({ id: u.id, name: u.name, email: u.email })));
+  const students = await getMessagingStudents(role === "TEACHER" ? session.user.id : null);
+  return NextResponse.json(students);
 }

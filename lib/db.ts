@@ -3935,6 +3935,56 @@ export async function countCourses(): Promise<number> {
 }
 
 // ----- Conversation & Message (التواصل الخاص مع الطلبة) -----
+export type MessagingStudent = {
+  id: string;
+  name: string;
+  email: string;
+  courses: { id: string; title: string }[];
+};
+
+export async function getMessagingStudents(teacherId: string | null): Promise<MessagingStudent[]> {
+  const rows = await sql`
+    SELECT u.id, u.name, u.email,
+      COALESCE(jsonb_agg(DISTINCT jsonb_build_object('id', c.id, 'title', COALESCE(NULLIF(c.title_ar, ''), c.title)))
+        FILTER (WHERE c.id IS NOT NULL), '[]'::jsonb) AS courses
+    FROM "User" u
+    LEFT JOIN "Enrollment" e ON e.user_id = u.id
+    LEFT JOIN "Course" c ON c.id = e.course_id
+      AND (${teacherId}::text IS NULL OR c.created_by_id = ${teacherId})
+    WHERE u.role = 'STUDENT'
+    GROUP BY u.id, u.name, u.email
+    HAVING ${teacherId}::text IS NULL OR COUNT(c.id) > 0
+    ORDER BY u.name, u.id
+  `;
+  return rows as MessagingStudent[];
+}
+
+/** One statement: validate every recipient, upsert private chats, and insert all messages atomically. */
+export async function sendBulkTextMessage(staffId: string, teacherId: string | null, studentIds: string[], content: string): Promise<number> {
+  const rows = await sql`
+    WITH recipients AS (
+      SELECT u.id FROM "User" u
+      WHERE u.id = ANY(${studentIds}::text[]) AND u.role = 'STUDENT'
+        AND (${teacherId}::text IS NULL OR EXISTS (
+          SELECT 1 FROM "Enrollment" e JOIN "Course" c ON c.id = e.course_id
+          WHERE e.user_id = u.id AND c.created_by_id = ${teacherId}
+        ))
+    ), conversations AS (
+      INSERT INTO "Conversation" (id, staff_user_id, student_user_id, created_at, updated_at)
+      SELECT ${generateId()} || r.id, ${staffId}, r.id, NOW(), NOW() FROM recipients r
+      WHERE (SELECT COUNT(*) FROM recipients) = ${studentIds.length}
+      ON CONFLICT (staff_user_id, student_user_id) DO UPDATE SET updated_at = NOW()
+      RETURNING id
+    ), sent AS (
+      INSERT INTO "Message" (id, conversation_id, sender_id, message_type, content, created_at)
+      SELECT ${generateId()} || c.id, c.id, ${staffId}, 'text', ${content}, NOW() FROM conversations c
+      RETURNING id
+    )
+    SELECT COUNT(*)::int AS count FROM sent
+  `;
+  return Number(rows[0]?.count ?? 0);
+}
+
 export async function getOrCreateConversation(staffUserId: string, studentUserId: string): Promise<Conversation> {
   const existing = await sql`
     SELECT * FROM "Conversation" WHERE staff_user_id = ${staffUserId} AND student_user_id = ${studentUserId} LIMIT 1
