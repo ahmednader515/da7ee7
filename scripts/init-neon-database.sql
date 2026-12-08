@@ -126,6 +126,7 @@ CREATE INDEX IF NOT EXISTS "Enrollment_course_id_idx" ON "Enrollment"(course_id)
 CREATE TABLE IF NOT EXISTS "ActivationCode" (
   id               TEXT PRIMARY KEY,
   course_id        TEXT NOT NULL REFERENCES "Course"(id) ON DELETE CASCADE,
+  scope            TEXT NOT NULL DEFAULT 'full' CHECK (scope IN ('full', 'partial')),
   code             TEXT NOT NULL UNIQUE,
   created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   used_at          TIMESTAMPTZ,

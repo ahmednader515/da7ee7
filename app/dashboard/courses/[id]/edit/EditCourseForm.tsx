@@ -6,16 +6,16 @@ import { uploadPdf } from "@/lib/upload-pdf";
 import { CourseFormSaveOverlay } from "../../CourseFormSaveOverlay";
 
 type CategoryOption = { id: string; name: string; nameAr?: string | null };
-type LessonRow = { title: string; videoUrl: string; content: string; pdfUrl: string; acceptsHomework: boolean };
-type QuestionOptionRow = { text: string; isCorrect: boolean };
-type QuestionRow = { type: "MULTIPLE_CHOICE" | "TRUE_FALSE"; questionText: string; options: QuestionOptionRow[] };
-type QuizRow = { title: string; timeLimitMinutes: string; questions: QuestionRow[] };
+type LessonRow = { id?: string; title: string; videoUrl: string; content: string; pdfUrl: string; acceptsHomework: boolean };
+type QuestionOptionRow = { id?: string; text: string; isCorrect: boolean };
+type QuestionRow = { id?: string; type: "MULTIPLE_CHOICE" | "TRUE_FALSE"; questionText: string; options: QuestionOptionRow[] };
+type QuizRow = { id?: string; title: string; timeLimitMinutes: string; questions: QuestionRow[] };
 
 export type ContentOrderEntry = { type: "lesson"; index: number } | { type: "quiz"; index: number };
 
 /** بيانات السؤال القادمة من الـ API قد تحتوي على نوع ESSAY (دورات قديمة) */
-type InitialQuestionRow = { type: "MULTIPLE_CHOICE" | "ESSAY" | "TRUE_FALSE"; questionText: string; options?: QuestionOptionRow[] };
-type InitialQuizRow = { title: string; timeLimitMinutes?: number | null; questions: InitialQuestionRow[] };
+type InitialQuestionRow = { id?: string; type: "MULTIPLE_CHOICE" | "ESSAY" | "TRUE_FALSE"; questionText: string; options?: QuestionOptionRow[] };
+type InitialQuizRow = { id?: string; title: string; timeLimitMinutes?: number | null; questions: InitialQuestionRow[] };
 
 type InitialData = {
   id: string;
@@ -95,13 +95,14 @@ export function EditCourseForm({ courseId, initialData }: { courseId: string; in
   const [quizzes, setQuizzes] = useState<QuizRow[]>(
     initialData.quizzes.length > 0
       ? initialData.quizzes.map((q) => ({
+          id: q.id,
           title: q.title,
           timeLimitMinutes: q.timeLimitMinutes != null ? String(q.timeLimitMinutes) : "",
           questions: q.questions.length > 0
             ? q.questions.map((qt) => {
                 const type = qt.type === "ESSAY" ? "MULTIPLE_CHOICE" as const : qt.type;
                 const options = qt.type === "TRUE_FALSE" ? (qt.options?.length ? qt.options : [{ text: "صح", isCorrect: true }, { text: "خطأ", isCorrect: false }]) : (qt.options?.length ? qt.options : [{ text: "", isCorrect: false }]);
-                return { type, questionText: qt.questionText, options };
+                return { id: qt.id, type, questionText: qt.questionText, options };
               })
             : [{ type: "MULTIPLE_CHOICE" as const, questionText: "", options: [{ text: "", isCorrect: false }] }],
         }))
@@ -245,6 +246,7 @@ export function EditCourseForm({ courseId, initialData }: { courseId: string; in
       .filter((q) => q.title.trim())
       .filter((q) => q.questions.some((qt) => qt.questionText.trim()) && q.questions.filter((qt) => qt.questionText.trim()).length > 0)
       .map((q) => ({
+        id: q.id,
         title: q.title.trim(),
         timeLimitMinutes: (() => {
           const n = parseInt(q.timeLimitMinutes, 10);
@@ -253,13 +255,14 @@ export function EditCourseForm({ courseId, initialData }: { courseId: string; in
         questions: q.questions
           .filter((qt) => qt.questionText.trim())
           .map((qt) => ({
+            id: qt.id,
             type: qt.type,
             questionText: qt.questionText.trim(),
             options:
               qt.type === "MULTIPLE_CHOICE"
-                ? qt.options.filter((o) => o.text.trim()).map((o) => ({ text: o.text.trim(), isCorrect: o.isCorrect }))
+                ? qt.options.filter((o) => o.text.trim()).map((o) => ({ id: o.id, text: o.text.trim(), isCorrect: o.isCorrect }))
                 : qt.type === "TRUE_FALSE"
-                  ? qt.options.map((o) => ({ text: o.text, isCorrect: o.isCorrect }))
+                  ? qt.options.map((o) => ({ id: o.id, text: o.text, isCorrect: o.isCorrect }))
                   : undefined,
           })),
       }));
@@ -290,6 +293,7 @@ export function EditCourseForm({ courseId, initialData }: { courseId: string; in
         ? { categoryName: form.categoryName.trim() }
         : form.categoryId ? { categoryId: form.categoryId } : { categoryId: null }),
       lessons: validLessons.map((l) => ({
+        id: l.id,
         title: l.title.trim(),
         videoUrl: l.videoUrl.trim() || undefined,
         content: l.content.trim() || undefined,

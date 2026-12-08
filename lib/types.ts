@@ -322,6 +322,7 @@ export interface Enrollment {
 /** كود تفعيل مجاني لدورة — للأدمن إنشاؤه وللطالب تفعيله */
 export interface ActivationCode {
   id: string;
+  scope: "full" | "partial";
   course_id: string;
   code: string;
   created_at: Date;

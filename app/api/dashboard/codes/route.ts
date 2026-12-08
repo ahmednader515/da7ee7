@@ -9,6 +9,7 @@ import {
   getCourseById,
 } from "@/lib/db";
 import { canManageCourse } from "@/lib/permissions";
+import { z } from "zod";
 
 /** قائمة أكواد التفعيل — للأدمن/مساعد الأدمن. اختياري: courseId */
 export async function GET(request: NextRequest) {
@@ -36,19 +37,22 @@ export async function POST(request: NextRequest) {
   if (!session || (session.user.role !== "ADMIN" && session.user.role !== "ASSISTANT_ADMIN" && session.user.role !== "TEACHER")) {
     return NextResponse.json({ error: "غير مصرح" }, { status: 403 });
   }
-  let body: { courseId?: string; count?: number; lessonIds?: string[]; quizIds?: string[] };
+  let body: unknown;
   try {
     body = await request.json();
   } catch {
     return NextResponse.json({ error: "طلب غير صالح" }, { status: 400 });
   }
-  const courseId = body.courseId?.trim();
-  const count = Math.min(Math.max(Number(body.count) || 1, 1), 500);
-  const lessonIds = Array.isArray(body.lessonIds) ? body.lessonIds.filter((x) => typeof x === "string") : [];
-  const quizIds = Array.isArray(body.quizIds) ? body.quizIds.filter((x) => typeof x === "string") : [];
-  if (!courseId) {
-    return NextResponse.json({ error: "معرف الدورة مطلوب" }, { status: 400 });
+  const parsed = z.object({
+    courseId: z.string().trim().min(1),
+    count: z.number().int().min(1).max(500).default(1),
+    lessonIds: z.array(z.string().trim().min(1)).max(1000).default([]),
+    quizIds: z.array(z.string().trim().min(1)).max(1000).default([]),
+  }).safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json({ error: "بيانات الأكواد غير صالحة" }, { status: 400 });
   }
+  const { courseId, count, lessonIds, quizIds } = parsed.data;
   if (session.user.role === "TEACHER") {
     const course = await getCourseById(courseId);
     const createdBy = course ? ((course as { createdById?: string | null; created_by_id?: string | null }).createdById ?? (course as { created_by_id?: string | null }).created_by_id ?? null) : null;
@@ -66,6 +70,9 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ created, count: created.length });
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
+    if (msg === "INVALID_CODE_SCOPE" || msg === "INVALID_CODE_COUNT") {
+      return NextResponse.json({ error: "المحتوى المحدد غير موجود أو لا يتبع هذه الدورة" }, { status: 400 });
+    }
     console.error("Dashboard codes POST:", error);
     if (msg.includes("ActivationCode") || msg.includes("ActivationCodeLesson") || msg.includes("does not exist") || msg.includes("relation")) {
       return NextResponse.json(
@@ -83,16 +90,17 @@ export async function DELETE(request: NextRequest) {
   if (!session || (session.user.role !== "ADMIN" && session.user.role !== "ASSISTANT_ADMIN" && session.user.role !== "TEACHER")) {
     return NextResponse.json({ error: "غير مصرح" }, { status: 403 });
   }
-  let body: { ids?: string[] };
+  let body: unknown;
   try {
     body = await request.json();
   } catch {
     return NextResponse.json({ error: "طلب غير صالح" }, { status: 400 });
   }
-  let ids = Array.isArray(body.ids) ? body.ids.filter((id) => typeof id === "string") : [];
-  if (ids.length === 0) {
+  const parsed = z.object({ ids: z.array(z.string().trim().min(1)).min(1).max(5000) }).safeParse(body);
+  if (!parsed.success) {
     return NextResponse.json({ error: "لم يتم تحديد أكواد للحذف" }, { status: 400 });
   }
+  let ids = [...new Set(parsed.data.ids)];
   if (session.user.role === "TEACHER") {
     const mine = await listActivationCodesForTeacher(session.user.id);
     const allowed = new Set(mine.map((x) => String((x as { id?: string }).id ?? "")));
@@ -102,8 +110,8 @@ export async function DELETE(request: NextRequest) {
     }
   }
   try {
-    await deleteActivationCodes(ids);
-    return NextResponse.json({ success: true, deleted: ids.length });
+    const deleted = await deleteActivationCodes(ids);
+    return NextResponse.json({ success: true, deleted });
   } catch (error) {
     console.error("Dashboard codes DELETE:", error);
     return NextResponse.json({ error: "فشل حذف الأكواد" }, { status: 500 });

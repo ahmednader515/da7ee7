@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { cache } from "react";
+import { randomInt } from "node:crypto";
 import { neon } from "@neondatabase/serverless";
 import type {
   User,
@@ -3111,10 +3112,29 @@ export async function deleteEnrollment(userId: string, courseId: string): Promis
 }
 
 // ----- ActivationCode (أكواد التفعيل المجانية للدورات) -----
+let activationCodeScopeReady: Promise<void> | undefined;
+
+/** Persist scope before content deletion can remove the last selected item. */
+export async function ensureActivationCodeScope(): Promise<void> {
+  if (!activationCodeScopeReady) {
+    activationCodeScopeReady = (async () => {
+      await sql.transaction([
+        sql`ALTER TABLE "ActivationCode" ADD COLUMN IF NOT EXISTS scope TEXT CHECK (scope IN ('full', 'partial'))`,
+        sql`UPDATE "ActivationCode" ac SET scope = CASE WHEN
+          EXISTS (SELECT 1 FROM "ActivationCodeLesson" l WHERE l.activation_code_id = ac.id)
+          OR EXISTS (SELECT 1 FROM "ActivationCodeQuiz" q WHERE q.activation_code_id = ac.id)
+          THEN 'partial' ELSE 'full' END WHERE scope IS NULL`,
+        sql`ALTER TABLE "ActivationCode" ALTER COLUMN scope SET DEFAULT 'full', ALTER COLUMN scope SET NOT NULL`,
+      ]);
+    })().catch(error => { activationCodeScopeReady = undefined; throw error; });
+  }
+  await activationCodeScopeReady;
+}
+
 function generateCodeString(): string {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   let s = "";
-  for (let i = 0; i < 10; i++) s += chars[Math.floor(Math.random() * chars.length)];
+  for (let i = 0; i < 10; i++) s += chars[randomInt(chars.length)];
   return s;
 }
 
@@ -3124,44 +3144,43 @@ export async function createActivationCodes(
   lessonIds?: string[] | null,
   quizIds?: string[] | null
 ): Promise<{ id: string; code: string }[]> {
-  const created: { id: string; code: string }[] = [];
-  const seen = new Set<string>();
+  await ensureActivationCodeScope();
+  if (!Number.isInteger(count) || count < 1 || count > 500) throw new Error("INVALID_CODE_COUNT");
   const scopedLessonIds = Array.isArray(lessonIds)
     ? Array.from(new Set(lessonIds.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())))
     : [];
   const scopedQuizIds = Array.isArray(quizIds)
     ? Array.from(new Set(quizIds.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())))
     : [];
-  for (let i = 0; i < count; i++) {
-    let code = generateCodeString();
-    while (seen.has(code)) code = generateCodeString();
-    seen.add(code);
-    const id = generateId();
-    await sql`
-      INSERT INTO "ActivationCode" (id, course_id, code, used_at, used_by_user_id)
-      VALUES (${id}, ${courseId}, ${code}, NULL, NULL)
-    `;
-    if (scopedLessonIds.length > 0) {
-      for (const lessonId of scopedLessonIds) {
-        await sql`
-          INSERT INTO "ActivationCodeLesson" (activation_code_id, lesson_id)
-          VALUES (${id}, ${lessonId})
-          ON CONFLICT (activation_code_id, lesson_id) DO NOTHING
-        `;
-      }
+  const [course, lessons, quizzes] = await Promise.all([
+    sql`SELECT id FROM "Course" WHERE id = ${courseId}`,
+    sql`SELECT id FROM "Lesson" WHERE course_id = ${courseId} AND id = ANY(${scopedLessonIds}::text[])`,
+    sql`SELECT id FROM "Quiz" WHERE course_id = ${courseId} AND id = ANY(${scopedQuizIds}::text[])`,
+  ]);
+  if (!course.length || lessons.length !== scopedLessonIds.length || quizzes.length !== scopedQuizIds.length) throw new Error("INVALID_CODE_SCOPE");
+  const scope = scopedLessonIds.length || scopedQuizIds.length ? "partial" : "full";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const created: { id: string; code: string }[] = [];
+    const seen = new Set<string>();
+    const queries = [];
+    for (let i = 0; i < count; i++) {
+      let code = generateCodeString();
+      while (seen.has(code)) code = generateCodeString();
+      seen.add(code);
+      const id = generateId();
+      queries.push(sql`INSERT INTO "ActivationCode" (id, course_id, code, scope) VALUES (${id}, ${courseId}, ${code}, ${scope})`);
+      for (const lessonId of scopedLessonIds) queries.push(sql`INSERT INTO "ActivationCodeLesson" (activation_code_id, lesson_id) VALUES (${id}, ${lessonId})`);
+      for (const quizId of scopedQuizIds) queries.push(sql`INSERT INTO "ActivationCodeQuiz" (activation_code_id, quiz_id) VALUES (${id}, ${quizId})`);
+      created.push({ id, code });
     }
-    if (scopedQuizIds.length > 0) {
-      for (const quizId of scopedQuizIds) {
-        await sql`
-          INSERT INTO "ActivationCodeQuiz" (activation_code_id, quiz_id)
-          VALUES (${id}, ${quizId})
-          ON CONFLICT (activation_code_id, quiz_id) DO NOTHING
-        `;
-      }
+    try {
+      await sql.transaction(queries);
+      return created;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "23505" || attempt === 2) throw error;
     }
-    created.push({ id, code });
   }
-  return created;
+  throw new Error("فشل إنشاء أكواد فريدة");
 }
 
 export type ActivationCodeWithCourse = ActivationCode & {
@@ -3172,6 +3191,7 @@ export type ActivationCodeWithCourse = ActivationCode & {
 };
 
 export async function listActivationCodes(courseId?: string | null): Promise<ActivationCodeWithCourse[]> {
+  await ensureActivationCodeScope();
   const rows = courseId
     ? await sql`
         SELECT ac.*, c.title as course_title, c.title_ar as course_title_ar,
@@ -3197,6 +3217,7 @@ export async function listActivationCodesForTeacher(
   teacherId: string,
   courseId?: string | null
 ): Promise<ActivationCodeWithCourse[]> {
+  await ensureActivationCodeScope();
   const cid = courseId?.trim() || null;
   const rows = cid
     ? await sql`
@@ -3219,55 +3240,41 @@ export async function listActivationCodesForTeacher(
   return (rows as Record<string, unknown>[]).map((r) => rowToCamel(r) as ActivationCodeWithCourse);
 }
 
-export async function getActivationCodeByCode(code: string): Promise<(ActivationCode & { courseId: string; lessonIds: string[]; quizIds: string[] }) | null> {
+export async function getActivationCodeByCode(code: string): Promise<(ActivationCode & { courseId: string; scope: "full" | "partial" }) | null> {
+  await ensureActivationCodeScope();
   const trimmed = code.trim().toUpperCase();
   if (!trimmed) return null;
-  const rows = await sql`
-    SELECT * FROM "ActivationCode" WHERE UPPER(TRIM(code)) = ${trimmed} AND used_at IS NULL LIMIT 1
-  `;
-  const r = rows[0] as Record<string, unknown> | undefined;
-  if (!r) return null;
-  const base = rowToCamel(r) as ActivationCode & { courseId: string };
-  try {
-    const codeId = String((r as { id?: string }).id ?? "");
-    const lessonRows = await sql`SELECT lesson_id FROM "ActivationCodeLesson" WHERE activation_code_id = ${codeId}`;
-    const quizRows = await sql`SELECT quiz_id FROM "ActivationCodeQuiz" WHERE activation_code_id = ${codeId}`;
-    const lessonIds = (lessonRows as { lesson_id?: string }[]).map((x) => String(x.lesson_id ?? "")).filter(Boolean);
-    const quizIds = (quizRows as { quiz_id?: string }[]).map((x) => String(x.quiz_id ?? "")).filter(Boolean);
-    return { ...base, lessonIds, quizIds };
-  } catch {
-    return { ...base, lessonIds: [], quizIds: [] };
-  }
+  const rows = await sql`SELECT * FROM "ActivationCode" WHERE UPPER(TRIM(code)) = ${trimmed} AND used_at IS NULL LIMIT 1`;
+  return rows[0] ? rowToCamel(rows[0]) as ActivationCode & { courseId: string; scope: "full" | "partial" } : null;
 }
 
-export async function useActivationCode(codeId: string, userId: string): Promise<{ courseId: string; lessonIds: string[]; quizIds: string[] } | null> {
-  // تحديث آمن لمنع تفعيل نفس الكود مرتين
-  const updated = await sql`
-    UPDATE "ActivationCode"
-    SET used_at = NOW(), used_by_user_id = ${userId}
-    WHERE id = ${codeId} AND used_at IS NULL
-    RETURNING course_id
-  `;
-  const row = updated[0] as { course_id?: string } | undefined;
-  if (!row?.course_id) return null;
-
-  let lessonIds: string[] = [];
-  let quizIds: string[] = [];
-  try {
-    const lessonRows = await sql`SELECT lesson_id FROM "ActivationCodeLesson" WHERE activation_code_id = ${codeId}`;
-    lessonIds = (lessonRows as { lesson_id?: string }[]).map((x) => String(x.lesson_id ?? "")).filter(Boolean);
-    const quizRows = await sql`SELECT quiz_id FROM "ActivationCodeQuiz" WHERE activation_code_id = ${codeId}`;
-    quizIds = (quizRows as { quiz_id?: string }[]).map((x) => String(x.quiz_id ?? "")).filter(Boolean);
-  } catch {
-    lessonIds = [];
-    quizIds = [];
-  }
-
-  // إذا لم يتم تحديد حصص ولا اختبارات => تسجيل كامل في الدورة (السلوك القديم)
-  if (lessonIds.length === 0 && quizIds.length === 0) {
-    await createEnrollment(userId, row.course_id);
-  }
-  return { courseId: row.course_id, lessonIds, quizIds };
+/** Claim and full-course enrollment commit together, including concurrent requests. */
+export async function redeemActivationCode(codeId: string, userId: string): Promise<{ courseId: string; scope: "full" | "partial" } | null> {
+  await ensureActivationCodeScope();
+  const results = await sql.transaction([
+    // Serialize redemptions for one student so two different codes cannot both
+    // be consumed while granting the same full-course enrollment.
+    sql`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`,
+    sql`
+    WITH claimed AS (
+      UPDATE "ActivationCode" ac SET used_at = NOW(), used_by_user_id = ${userId}
+      WHERE ac.id = ${codeId} AND ac.used_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM "Enrollment" e WHERE e.user_id = ${userId} AND e.course_id = ac.course_id)
+        AND (ac.scope = 'full'
+          OR EXISTS (SELECT 1 FROM "ActivationCodeLesson" l WHERE l.activation_code_id = ac.id)
+          OR EXISTS (SELECT 1 FROM "ActivationCodeQuiz" q WHERE q.activation_code_id = ac.id))
+      RETURNING course_id, scope
+    ), enrolled AS (
+      INSERT INTO "Enrollment" (id, user_id, course_id)
+      SELECT ${generateId()}, ${userId}, course_id FROM claimed WHERE scope = 'full'
+      ON CONFLICT (user_id, course_id) DO NOTHING
+      RETURNING id
+    )
+    SELECT course_id, scope FROM claimed
+  `,
+  ]);
+  const row = results[1][0];
+  return row ? { courseId: String(row.course_id), scope: row.scope as "full" | "partial" } : null;
 }
 
 /** الحصص المسموح بها لطالب داخل كورس عبر أكواد حصص محددة */
@@ -3311,6 +3318,7 @@ export async function hasPartialCourseAccess(userId: string, courseId: string): 
 
 /** دورات الطالب: المسجّل فيها + الدورات المتاحة عبر أكواد (حصص/اختبارات محددة) + كل الدورات المدفوعة المنشورة عند اشتراك منصة نشط */
 export async function getAccessibleCoursesForUser(userId: string): Promise<(Course & { category?: Category })[]> {
+  await ensureActivationCodeScope();
   await ensurePlatformSubscriptionSchema();
   const rows = await sql`
     SELECT c.*, cat.id as cat_id, cat.name as cat_name, cat.name_ar as cat_name_ar, cat.slug as cat_slug
@@ -3321,13 +3329,7 @@ export async function getAccessibleCoursesForUser(userId: string): Promise<(Cour
       UNION
       SELECT ac.course_id
       FROM "ActivationCode" ac
-      JOIN "ActivationCodeLesson" acl ON acl.activation_code_id = ac.id
-      WHERE ac.used_by_user_id = ${userId} AND ac.used_at IS NOT NULL
-      UNION
-      SELECT ac.course_id
-      FROM "ActivationCode" ac
-      JOIN "ActivationCodeQuiz" acq ON acq.activation_code_id = ac.id
-      WHERE ac.used_by_user_id = ${userId} AND ac.used_at IS NOT NULL
+      WHERE ac.used_by_user_id = ${userId} AND ac.used_at IS NOT NULL AND ac.scope = 'partial'
     )
     OR (
       EXISTS (
@@ -3350,11 +3352,13 @@ export async function getAccessibleCoursesForUser(userId: string): Promise<(Cour
 }
 
 export async function deleteActivationCode(id: string): Promise<void> {
-  await sql`DELETE FROM "ActivationCode" WHERE id = ${id}`;
+  await deleteActivationCodes([id]);
 }
 
-export async function deleteActivationCodes(ids: string[]): Promise<void> {
-  for (const id of ids) await deleteActivationCode(id);
+export async function deleteActivationCodes(ids: string[]): Promise<number> {
+  // Redeemed codes are access records and must survive administrative cleanup.
+  const rows = await sql`DELETE FROM "ActivationCode" WHERE id = ANY(${ids}::text[]) AND used_at IS NULL RETURNING id`;
+  return rows.length;
 }
 
 // ----- HomeworkSubmission (استلام واجبات الطلاب — مرتبط بحصة أو بالكورس) -----

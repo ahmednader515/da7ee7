@@ -14,6 +14,7 @@ type CodeRow = {
   courseTitleAr?: string;
   lessonCount?: number | null;
   quizCount?: number | null;
+  scope: "full" | "partial";
 };
 
 export function CodesManage({ courseOptions }: { courseOptions: { id: string; title: string }[] }) {
@@ -71,8 +72,9 @@ export function CodesManage({ courseOptions }: { courseOptions: { id: string; ti
   }, [codes, searchCode]);
 
   function toggleSelectAll() {
-    if (selectedIds.size === filteredCodes.length) setSelectedIds(new Set());
-    else setSelectedIds(new Set(filteredCodes.map((c) => c.id)));
+    const unused = filteredCodes.filter(c => !c.usedAt);
+    if (unused.every(c => selectedIds.has(c.id))) setSelectedIds(new Set());
+    else setSelectedIds(new Set(unused.map((c) => c.id)));
   }
 
   function load() {
@@ -519,7 +521,7 @@ export function CodesManage({ courseOptions }: { courseOptions: { id: string; ti
                   <th className="p-2 text-right">
                     <input
                       type="checkbox"
-                      checked={filteredCodes.length > 0 && selectedIds.size === filteredCodes.length}
+                      checked={unusedCodes.length > 0 && unusedCodes.every(c => selectedIds.has(c.id))}
                       onChange={toggleSelectAll}
                       className="rounded border-[var(--color-border)]"
                     />
@@ -540,6 +542,7 @@ export function CodesManage({ courseOptions }: { courseOptions: { id: string; ti
                       <input
                         type="checkbox"
                         checked={selectedIds.has(row.id)}
+                        disabled={!!row.usedAt}
                         onChange={() => toggleSelect(row.id)}
                         className="rounded border-[var(--color-border)]"
                       />
@@ -552,7 +555,8 @@ export function CodesManage({ courseOptions }: { courseOptions: { id: string; ti
                       {(() => {
                         const lc = row.lessonCount ?? 0;
                         const qc = row.quizCount ?? 0;
-                        if (lc === 0 && qc === 0) return "الدورة كاملة";
+                        if (row.scope === "full") return "الدورة كاملة";
+                        if (lc === 0 && qc === 0) return "تم حذف المحتوى المحدد";
                         if (lc > 0 && qc > 0) return `حصص (${lc}) + اختبارات (${qc})`;
                         if (lc > 0) return `حصص محددة (${lc})`;
                         return `اختبارات محددة (${qc})`;
@@ -579,7 +583,8 @@ export function CodesManage({ courseOptions }: { courseOptions: { id: string; ti
                       <button
                         type="button"
                         onClick={() => handleDelete(row.id)}
-                        disabled={deletingIds.has(row.id)}
+                        disabled={!!row.usedAt || deletingIds.has(row.id)}
+                        title={row.usedAt ? "يُحتفظ بالكود المستخدم للحفاظ على وصول الطالب" : undefined}
                         className={
                           confirmDeleteIds.has(row.id)
                             ? "font-medium text-red-600 hover:underline"

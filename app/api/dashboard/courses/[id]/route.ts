@@ -5,24 +5,39 @@ import { canManageCourse } from "@/lib/permissions";
 import {
   getCourseById,
   getCourseForEdit,
-  updateCourse,
   deleteCourse,
-  deleteLessonsByCourseId,
-  deleteQuizzesByCourseId,
-  createLesson,
-  createQuiz,
-  createQuestion,
-  createQuestionOption,
   findCategoryByNameForDashboard,
   createCategory,
   categoryIsManageableOnDashboard,
 } from "@/lib/db";
 
-type LessonInput = { title: string; titleAr?: string; videoUrl?: string; content?: string; pdfUrl?: string; acceptsHomework?: boolean };
-type QuestionOptionInput = { text: string; isCorrect: boolean };
-type QuestionInput = { type: "MULTIPLE_CHOICE" | "ESSAY" | "TRUE_FALSE"; questionText: string; options?: QuestionOptionInput[] };
-type QuizInput = { title: string; timeLimitMinutes?: number | null; questions: QuestionInput[] };
-type ContentOrderEntry = { type: "lesson"; index: number } | { type: "quiz"; index: number };
+import { saveCourseContent } from "@/lib/course-content";
+import { z } from "zod";
+
+const courseUpdateSchema = z.object({
+  title: z.string().trim().min(1),
+  description: z.string().trim().min(1),
+  shortDesc: z.string().optional(),
+  imageUrl: z.string().optional(),
+  price: z.number().finite().min(0).optional(),
+  isPublished: z.boolean().optional(),
+  maxQuizAttempts: z.number().int().min(1).nullable().optional(),
+  categoryId: z.string().nullable().optional(),
+  categoryName: z.string().optional(),
+  acceptsHomework: z.boolean().optional(),
+  lessons: z.array(z.object({
+    id: z.string().min(1).optional(), title: z.string(), titleAr: z.string().optional(),
+    videoUrl: z.string().optional(), content: z.string().optional(), pdfUrl: z.string().optional(), acceptsHomework: z.boolean().optional(),
+  })).optional(),
+  quizzes: z.array(z.object({
+    id: z.string().min(1).optional(), title: z.string(), timeLimitMinutes: z.number().int().min(1).nullable().optional(),
+    questions: z.array(z.object({
+      id: z.string().min(1).optional(), type: z.enum(["MULTIPLE_CHOICE", "ESSAY", "TRUE_FALSE"]), questionText: z.string(),
+      options: z.array(z.object({ id: z.string().min(1).optional(), text: z.string(), isCorrect: z.boolean() })).optional(),
+    })),
+  })).optional(),
+  contentOrder: z.array(z.object({ type: z.enum(["lesson", "quiz"]), index: z.number().int().min(0) })).optional(),
+});
 
 /** تحديث دورة - للأدمن ومساعد الأدمن */
 export async function PUT(
@@ -35,23 +50,11 @@ export async function PUT(
   }
 
   const { id } = await params;
-  let body: {
-    title?: string;
-    description?: string;
-    shortDesc?: string;
-    imageUrl?: string;
-    price?: number;
-    isPublished?: boolean;
-    maxQuizAttempts?: number | null;
-    categoryId?: string | null;
-    categoryName?: string;
-    acceptsHomework?: boolean;
-    lessons?: LessonInput[];
-    quizzes?: QuizInput[];
-    contentOrder?: ContentOrderEntry[];
-  };
+  let body: z.infer<typeof courseUpdateSchema>;
   try {
-    body = await request.json();
+    const parsed = courseUpdateSchema.safeParse(await request.json());
+    if (!parsed.success) return NextResponse.json({ error: "بيانات الدورة غير صالحة" }, { status: 400 });
+    body = parsed.data;
   } catch {
     return NextResponse.json({ error: "طلب غير صالح" }, { status: 400 });
   }
@@ -64,7 +67,6 @@ export async function PUT(
   if (!canManageCourse(session.user.role, session.user.id, createdBy)) {
     return NextResponse.json({ error: "غير مصرح" }, { status: 403 });
   }
-  const slug = (course as { slug?: string }).slug ?? "";
 
   const title = body.title?.trim();
   const description = body.description?.trim();
@@ -108,81 +110,13 @@ export async function PUT(
     }
   }
 
-  await updateCourse(id, {
-    title,
-    title_ar: title,
-    description,
-    short_desc: body.shortDesc?.trim() || null,
-    image_url: body.imageUrl?.trim() || null,
-    price: body.price ?? 0,
-    is_published: body.isPublished ?? true,
-    max_quiz_attempts: body.maxQuizAttempts ?? null,
-    ...(categoryId !== undefined && { category_id: categoryId }),
-    ...(body.acceptsHomework !== undefined && { accepts_homework: body.acceptsHomework }),
-  });
-
-  await deleteLessonsByCourseId(id);
-  const lessons = body.lessons ?? [];
-  const quizzes = body.quizzes ?? [];
-  const contentOrder =
-    body.contentOrder ??
-    ([
-      ...lessons.map((_, i) => ({ type: "lesson" as const, index: i })),
-      ...quizzes.map((_, i) => ({ type: "quiz" as const, index: i })),
-    ] satisfies ContentOrderEntry[]);
-
-  for (let i = 0; i < lessons.length; i++) {
-    const le = lessons[i];
-    const lessonSlug = `${slug}-${i + 1}`.replace(/\s+/g, "-");
-    const order = contentOrder.findIndex((e) => e.type === "lesson" && e.index === i);
-    const orderVal = order >= 0 ? order : i;
-    await createLesson({
-      course_id: id,
-      title: le.title?.trim() || `حصة ${i + 1}`,
-      title_ar: le.titleAr?.trim() || null,
-      slug: lessonSlug,
-      content: le.content?.trim() || null,
-      video_url: le.videoUrl?.trim() || null,
-      pdf_url: le.pdfUrl?.trim() || null,
-      order: orderVal,
-      accepts_homework: !!le.acceptsHomework,
-    });
-  }
-
-  await deleteQuizzesByCourseId(id);
-  for (let qi = 0; qi < quizzes.length; qi++) {
-    const q = quizzes[qi];
-    const mins = q.timeLimitMinutes;
-    const timeLimitMinutes =
-      typeof mins === "number" && Number.isFinite(mins) && mins >= 1 ? mins : null;
-    const order = contentOrder.findIndex((e) => e.type === "quiz" && e.index === qi);
-    const orderVal = order >= 0 ? order : lessons.length + qi;
-    const quiz = await createQuiz({
-      course_id: id,
-      title: q.title?.trim() || `اختبار ${qi + 1}`,
-      order: orderVal,
-      time_limit_minutes: timeLimitMinutes,
-    });
-    const questions = q.questions ?? [];
-    for (let qti = 0; qti < questions.length; qti++) {
-      const qt = questions[qti];
-      const qType = qt.type === "ESSAY" ? "ESSAY" : qt.type === "TRUE_FALSE" ? "TRUE_FALSE" : "MULTIPLE_CHOICE";
-      const question = await createQuestion({
-        quiz_id: quiz.id,
-        type: qType,
-        question_text: qt.questionText?.trim() || "",
-        order: qti + 1,
-      });
-      if ((qt.type === "MULTIPLE_CHOICE" || qt.type === "TRUE_FALSE") && Array.isArray(qt.options)) {
-        for (const opt of qt.options) {
-          await createQuestionOption({
-            question_id: question.id,
-            text: opt.text?.trim() || "",
-            is_correct: !!opt.isCorrect,
-          });
-        }
-      }
+  try {
+    await saveCourseContent(id, body.lessons, body.quizzes, body.contentOrder, { ...body, categoryId });
+  } catch (error) {
+    if (error instanceof Error && error.message === "INVALID_CONTENT_ID") {
+      return NextResponse.json({ error: "معرف المحتوى غير صالح أو لا يتبع هذه الدورة" }, { status: 400 });
     }
+    throw error;
   }
 
   return NextResponse.json({ success: true });
@@ -223,6 +157,7 @@ export async function GET(
     maxQuizAttempts: c.maxQuizAttempts ?? c.max_quiz_attempts ?? null,
     categoryId: (c as { categoryId?: string | null }).categoryId ?? null,
     lessons: data.lessons.map((l) => ({
+      id: l.id,
       title: l.title,
       titleAr: l.titleAr ?? l.title_ar,
       videoUrl: l.videoUrl ?? l.video_url,
@@ -231,12 +166,14 @@ export async function GET(
       acceptsHomework: Boolean((l as { acceptsHomework?: boolean; accepts_homework?: boolean }).acceptsHomework ?? (l as { accepts_homework?: boolean }).accepts_homework ?? false),
     })),
     quizzes: data.quizzes.map((q) => ({
+      id: q.id,
       title: q.title,
       timeLimitMinutes: (q as { timeLimitMinutes?: number | null }).timeLimitMinutes ?? null,
       questions: (q.questions ?? []).map((qt) => ({
+        id: qt.id,
         type: qt.type,
         questionText: qt.questionText ?? qt.question_text,
-        options: (qt.options ?? []).map((o) => ({ text: o.text, isCorrect: o.isCorrect ?? o.is_correct })),
+        options: (qt.options ?? []).map((o) => ({ id: o.id, text: o.text, isCorrect: o.isCorrect ?? o.is_correct })),
       })),
     })),
   };

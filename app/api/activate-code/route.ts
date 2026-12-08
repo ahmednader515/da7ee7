@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
-import { getActivationCodeByCode, useActivationCode, getEnrollment } from "@/lib/db";
+import { getActivationCodeByCode, redeemActivationCode, getEnrollment } from "@/lib/db";
+import { z } from "zod";
 
 /** تفعيل كود مجاني لدورة — للطالب فقط */
 export async function POST(request: NextRequest) {
@@ -10,16 +11,17 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "يجب تسجيل الدخول كطالب" }, { status: 403 });
   }
 
-  let body: { code?: string };
+  let body: unknown;
   try {
     body = await request.json();
   } catch {
     return NextResponse.json({ error: "طلب غير صالح" }, { status: 400 });
   }
-  const code = body.code?.trim();
-  if (!code) {
+  const parsed = z.object({ code: z.string().trim().min(1).max(100) }).safeParse(body);
+  if (!parsed.success) {
     return NextResponse.json({ error: "كود التفعيل مطلوب" }, { status: 400 });
   }
+  const code = parsed.data.code;
 
   const row = await getActivationCodeByCode(code);
   if (!row) {
@@ -32,12 +34,12 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "أنت مسجّل أصلاً في هذه الدورة" }, { status: 400 });
   }
 
-  const result = await useActivationCode(row.id, session.user.id);
+  const result = await redeemActivationCode(row.id, session.user.id);
   if (!result) {
     return NextResponse.json({ error: "كود غير صالح أو مستخدم مسبقاً" }, { status: 404 });
   }
 
-  const isPartial = (result.lessonIds?.length ?? 0) > 0 || (result.quizIds?.length ?? 0) > 0;
+  const isPartial = result.scope === "partial";
   return NextResponse.json({
     success: true,
     message: isPartial
